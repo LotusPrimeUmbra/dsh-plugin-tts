@@ -125,17 +125,85 @@ window.__ModuleLoader__.load({
       return new Ctx();
     }
 
-    const TARGET_RATE = 24000;
+    function readU32LE(bytes, at) {
+      if (at + 4 > bytes.length) return 0;
+      return (bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0;
+    }
 
-    /** 解码任意音频 → 单声道 Float32（24kHz），浏览器负责重采样。 */
+    /** 从 WAV 的 fmt 块读真实采样率；不是 WAV 或读不到返回 0（不猜）。 */
+    function wavSampleRate(bytes) {
+      if (!bytes || bytes.length < 12) return 0;
+      const tag = (from) => String.fromCharCode(bytes[from], bytes[from + 1], bytes[from + 2], bytes[from + 3]);
+      if (tag(0) !== "RIFF" || tag(8) !== "WAVE") return 0;
+      let pos = 12;
+      while (pos + 8 <= bytes.length) {
+        const id = tag(pos);
+        const size = readU32LE(bytes, pos + 4);
+        if (id === "fmt " && pos + 16 <= bytes.length) {
+          const rate = readU32LE(bytes, pos + 12);
+          return rate >= 8000 && rate <= 384000 ? rate : 0;
+        }
+        pos += 8 + size + (size % 2);
+      }
+      return 0;
+    }
+
+    /** 从 MP3 帧头读采样率（跳过 ID3v2）；读不到返回 0。 */
+    function mp3SampleRate(bytes) {
+      if (!bytes || bytes.length < 4) return 0;
+      let pos = 0;
+      if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33 && bytes.length >= 10) {
+        const size = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
+        pos = 10 + size;
+      }
+      for (let i = pos; i + 4 <= bytes.length; i += 1) {
+        if (bytes[i] !== 0xff || (bytes[i + 1] & 0xe0) !== 0xe0) continue;
+        const version = (bytes[i + 1] >> 3) & 0x03; // 0=MPEG2.5, 1=保留, 2=MPEG2, 3=MPEG1
+        const layer = (bytes[i + 1] >> 1) & 0x03; // 0=保留, 1=Layer III
+        const rateIndex = (bytes[i + 2] >> 2) & 0x03;
+        if (version === 1 || layer === 0 || rateIndex === 3) continue;
+        const table = version === 3 ? [44100, 48000, 32000]
+          : version === 2 ? [22050, 24000, 16000]
+            : [11025, 12000, 8000];
+        return table[rateIndex];
+      }
+      return 0;
+    }
+
+    function detectSourceRate(bytes, fileName) {
+      const ext = String(fileName || "").toLowerCase().match(/\.[^.]+$/)?.[0] || "";
+      if (ext === ".wav" || ext === ".wave") return wavSampleRate(bytes);
+      if (ext === ".mp3") return mp3SampleRate(bytes);
+      return wavSampleRate(bytes) || mp3SampleRate(bytes);
+    }
+
+    /**
+     * 解码任意音频 → 单声道 Float32，**保留源采样率**（不再强制 24kHz）。
+     *
+     * 先用容器头里读到的采样率建 OfflineAudioContext 再解码：decodeAudioData 只会
+     * 重采样到 context 的采样率，同率时就是原样解码。读不到头时才退回 AudioContext，
+     * 这时浏览器会把音频拉到设备采样率——属于无法避免的兜底，不是常态。
+     */
     async function decodeMono(file) {
       const buffer = await file.arrayBuffer();
-      const ctx = audioContext();
-      let decoded;
-      try {
-        decoded = await ctx.decodeAudioData(buffer.slice(0));
-      } finally {
-        void ctx.close();
+      const sourceRate = detectSourceRate(new Uint8Array(buffer), file.name);
+      const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      let decoded = null;
+      if (sourceRate && Offline) {
+        try {
+          const offline = new Offline(1, 1, sourceRate);
+          decoded = await offline.decodeAudioData(buffer.slice(0));
+        } catch {
+          decoded = null;
+        }
+      }
+      if (!decoded) {
+        const ctx = audioContext();
+        try {
+          decoded = await ctx.decodeAudioData(buffer.slice(0));
+        } finally {
+          void ctx.close();
+        }
       }
       const channels = decoded.numberOfChannels;
       let monoData;
@@ -148,18 +216,22 @@ window.__ModuleLoader__.load({
           for (let i = 0; i < data.length; i += 1) monoData[i] += data[i] / channels;
         }
       }
-      const rate = decoded.sampleRate;
-      if (rate === TARGET_RATE) return { mono: monoData, rate: TARGET_RATE };
-      const outLen = Math.max(1, Math.round((monoData.length * TARGET_RATE) / rate));
+      return { mono: monoData, rate: decoded.sampleRate };
+    }
+
+    /** 线性重采样（只在上传多段、采样率不一致时用来对齐到统一采样率）。 */
+    function resampleMono(monoData, fromRate, toRate) {
+      if (!(fromRate > 0) || !(toRate > 0) || fromRate === toRate) return monoData;
+      const outLen = Math.max(1, Math.round((monoData.length * toRate) / fromRate));
       const out = new Float32Array(outLen);
       for (let i = 0; i < outLen; i += 1) {
-        const src = (i * rate) / TARGET_RATE;
+        const src = (i * fromRate) / toRate;
         const i0 = Math.floor(src);
         const i1 = Math.min(monoData.length - 1, i0 + 1);
         const t = src - i0;
         out[i] = monoData[i0] * (1 - t) + monoData[i1] * t;
       }
-      return { mono: out, rate: TARGET_RATE };
+      return out;
     }
 
     function rmsAt(monoData, start, size) {
@@ -183,7 +255,7 @@ window.__ModuleLoader__.load({
     const REF_MAX_BASE64_BYTES = 10 * 1024 * 1024;
     /** 官方支持格式（与小米 MiMo 一致）：wav / wave / mp3。 */
     const REF_ALLOWED_EXT = [".wav", ".wave", ".mp3"];
-    // decodeAudioData 会把整段解码成 float（24kHz 单声道约 96KB/秒），所以先卡文件体积：
+    // decodeAudioData 会把整段解码成 float（内存约 = 采样率 × 4 字节/秒），所以先卡文件体积：
     // 200MB 的 wav 一解码就是几个 G，标签页会直接崩。
     const REF_MAX_INPUT_BYTES = 64 * 1024 * 1024;
     // 伴奏只做人声长度的循环播放，30MB 已经够长（mp3 约 20~30 分钟）。
@@ -367,10 +439,11 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 把用户选的若干音频文件剪成一段 24kHz 单声道 WAV（多段按顺序拼接）。
+     * 把用户选的若干音频文件剪成一段单声道 WAV（保留原采样率，多段按顺序拼接）。
      *
      * 官方只限制「Base64 后 ≤ 10 MB」，不限时长，所以这里**不再截断 30 秒**。
-     * 默认会按自适应噪声底裁掉首尾静音、从干净人声开始（避免合成出来的开头带杂音）；
+     * 默认会按自适应噪声底裁掉首尾静音、从干净人声开始，**保留说话过程中的语气停顿**
+     * （内部停顿是音色说话风格的一部分，不改动）；
      * 「截取」输入框仍然可用，是给用户手动微调的手段，不是强制上限。
      */
     async function buildReferenceWav(files, options = {}) {
@@ -387,15 +460,19 @@ window.__ModuleLoader__.load({
       let counted = 0;
       for (const file of files) {
         const decoded = await decodeMono(file);
-        parts.push(decoded.mono);
+        parts.push(decoded);
         counted += 1;
       }
-      let merged = parts.length === 1 ? parts[0] : concatMono(parts);
-      const originalSeconds = merged.length / TARGET_RATE;
+      // 多段素材采样率可能不同：统一到其中最高的那个（只会上采样低的那几段，
+      // 不会把 48kHz 的素材降成 24kHz）；单文件上传时就是原采样率，完全不重采样。
+      const rate = parts.reduce((max, part) => Math.max(max, part.rate || 0), 0) || 24000;
+      const aligned = parts.map((part) => (part.rate === rate ? part.mono : resampleMono(part.mono, part.rate, rate)));
+      let merged = aligned.length === 1 ? aligned[0] : concatMono(aligned);
+      const originalSeconds = merged.length / rate;
       let trimmed = false;
       if (options.trimSilence !== false) {
-        const threshold = silenceThresholdOf(frameRms(merged, TARGET_RATE));
-        const bounds = findVoiceBounds(merged, TARGET_RATE, threshold);
+        const threshold = silenceThresholdOf(frameRms(merged, rate));
+        const bounds = findVoiceBounds(merged, rate, threshold);
         if (bounds.start > 0 || bounds.end < merged.length) {
           merged = merged.subarray(bounds.start, bounds.end);
           trimmed = true;
@@ -404,9 +481,9 @@ window.__ModuleLoader__.load({
       const startSec = Number(options.startSec) || 0;
       const lengthSec = Number(options.lengthSec) || 0;
       if (startSec > 0 || lengthSec > 0) {
-        merged = sliceMono(merged, TARGET_RATE, {
+        merged = sliceMono(merged, rate, {
           startSec,
-          lengthSec: lengthSec > 0 ? lengthSec : Math.max(1, merged.length / TARGET_RATE),
+          lengthSec: lengthSec > 0 ? lengthSec : Math.max(1, merged.length / rate),
         });
       }
       // 自动截取：超过 60 秒就挑「有效语音最多」的一段保留（15~60 秒是克隆更准的甜点区）。
@@ -414,26 +491,27 @@ window.__ModuleLoader__.load({
       let clipped = false;
       let clipFromSec = 0;
       if (!(startSec > 0 || lengthSec > 0)) {
-        const maxFrames = Math.round(REF_MAX_SECONDS * TARGET_RATE);
+        const maxFrames = Math.round(REF_MAX_SECONDS * rate);
         if (merged.length > maxFrames) {
-          const clipThreshold = silenceThresholdOf(frameRms(merged, TARGET_RATE));
-          const win = pickBestWindow(merged, TARGET_RATE, REF_MAX_SECONDS, clipThreshold);
+          const clipThreshold = silenceThresholdOf(frameRms(merged, rate));
+          const win = pickBestWindow(merged, rate, REF_MAX_SECONDS, clipThreshold);
           merged = merged.subarray(win.start, win.end);
           clipped = true;
-          clipFromSec = win.start / TARGET_RATE;
+          clipFromSec = win.start / rate;
         }
       }
-      const seconds = merged.length / TARGET_RATE;
-      const threshold = silenceThresholdOf(frameRms(merged, TARGET_RATE));
-      const speechSeconds = measureSpeechSeconds(merged, TARGET_RATE, threshold);
-      const wav = encodeWav(merged, TARGET_RATE);
+      // 内部停顿原样保留：停顿的节奏本身就是这个音色的说话风格，不能当噪声删掉。
+      const seconds = merged.length / rate;
+      const threshold = silenceThresholdOf(frameRms(merged, rate));
+      const speechSeconds = measureSpeechSeconds(merged, rate, threshold);
+      const wav = encodeWav(merged, rate);
       const b64Bytes = Math.ceil(wav.length / 3) * 4;
       if (b64Bytes > REF_MAX_BASE64_BYTES) {
-        // 24kHz 16bit 单声道：10MB Base64 ≈ 163 秒。给用户一个可执行的上限。
-        const maxSeconds = Math.floor((REF_MAX_BASE64_BYTES * 3) / 4 / (TARGET_RATE * 2));
+        // 16bit 单声道：按实际采样率算 10MB Base64 能放多少秒，给用户一个可执行的上限。
+        const maxSeconds = Math.floor((REF_MAX_BASE64_BYTES * 3) / 4 / (rate * 2));
         throw new Error(
           `参考音频过大：Base64 后 ${(b64Bytes / 1024 / 1024).toFixed(2)} MB，官方上限 10 MB`
-          + `（当前 ${seconds.toFixed(1)} 秒；可剪到约 ${maxSeconds} 秒内，或勾选「原样上传」直接传 MP3）`,
+          + `（当前 ${seconds.toFixed(1)} 秒 @ ${rate}Hz；可剪到约 ${maxSeconds} 秒内，或勾选「原样上传」直接传 MP3）`,
         );
       }
       return {
@@ -446,6 +524,7 @@ window.__ModuleLoader__.load({
         b64Bytes,
         clipped,
         clipFromSec,
+        rate,
         // 15 秒以下不拦，只提示：用户可能只有这一小段素材。
         tooShort: seconds < REF_MIN_SECONDS,
       };
@@ -1029,7 +1108,7 @@ window.__ModuleLoader__.load({
       const info = kind === "sing" ? config.singRef : config.clone;
       const layout = (config.refLayout && config.refLayout[kind === "sing" ? "sing" : "clone"]) || {};
       const [files, setFiles] = useState([]);
-      // 默认「去静音 + 从干净人声开始」：官方不限时长，只限 Base64 ≤10MB，所以不再有 30 秒截断。
+      // 默认「裁首尾静音 + 从干净人声开始」，内部语气停顿保留：官方不限时长，只限 Base64 ≤10MB，所以不再有 30 秒截断。
       // 截取输入框保留，是给用户手动微调的手段，不是强制上限。
       const [options, setOptions] = useState({ lengthSec: "0", startSec: "0", trim: true, raw: false });
       const [url, setUrl] = useState("");
@@ -1128,7 +1207,7 @@ window.__ModuleLoader__.load({
           { style: { fontSize: 10, color: tone.faint, lineHeight: 1.5 } },
           kind === "sing"
             ? "（旧版唱歌参考）只当歌词 / 音调 / 旋律的素材参考，不参与音色。"
-            : "只有参考音频里的音色被复刻。支持 WAV / WAVE / MP3（与小米 MiMo 官方一致），Base64 后上限 10 MB。默认自动裁掉首尾静音、从干净人声开始，并自动截取到 15~60 秒（长一点克隆更准；超过 60 秒挑有效语音最集中的一段，不足 15 秒只提示）。",
+            : "只有参考音频里的音色被复刻。支持 WAV / WAVE / MP3（与小米 MiMo 官方一致），Base64 后上限 10 MB。默认自动裁掉首尾静音、从干净人声开始，并自动截取到 15~60 秒（长一点克隆更准；超过 60 秒挑有效语音最集中的一段，不足 15 秒只提示）；**说话过程中的语气停顿原样保留**，因为停顿节奏也是这个音色说话风格的一部分。上传时保留原采样率。",
           layout.dir ? ` 目录：${layout.dir}` : "",
           info && info.backups && info.backups.count
             ? ` ｜ 备份 ${info.backups.count} 份 / ${fmtBytes(info.backups.bytes)}（最多保留 ${info.backups.keepLimit || 30} 份）`
@@ -1187,7 +1266,7 @@ window.__ModuleLoader__.load({
               checked: options.trim,
               onChange: (e) => setOptions((prev) => ({ ...prev, trim: e.target.checked })),
             }),
-            "去静音",
+            "裁首尾静音",
           ),
           h(
             "label",
@@ -1213,7 +1292,7 @@ window.__ModuleLoader__.load({
               value: options.startSec,
               onChange: (e) => setOptions((prev) => ({ ...prev, startSec: e.target.value })),
               style: { ...inputStyle, width: 62, padding: "3px 6px" },
-              title: "起始秒数（在自动去静音之后）",
+              title: "起始秒数（按裁掉首尾静音后的时间轴）",
             }),
             "秒起",
             h("input", {
@@ -2733,8 +2812,9 @@ window.__ModuleLoader__.load({
       // 用户感知就是「每次音色/语速都不一样」。与其让他自己猜，不如上传当场说清楚。
       const refMessage = (kind, built) => {
         const label = kind === "sing" ? "唱歌参考" : "说话音色";
+        const rateLabel = built.rate ? `${Math.round(built.rate / 100) / 10}kHz` : "保留原采样率";
         const head = `${label}已上传：${built.seconds.toFixed(1)} 秒 / ${fmtBytes(built.bytes.length)}`
-          + (built.raw ? "（原样上传）" : "（24kHz 单声道 wav）");
+          + (built.raw ? "（原样上传）" : `（单声道 wav，${rateLabel}）`);
         const parts = [head];
         if (built.trimmed) {
           parts.push(`已自动裁掉首尾静音、从干净人声开始（原长 ${built.originalSeconds.toFixed(1)} 秒）`);
